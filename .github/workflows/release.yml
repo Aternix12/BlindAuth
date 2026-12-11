@@ -1,0 +1,91 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: blind-auth.exe
+            artifact: blind-auth-windows-x86_64.exe
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: blind-auth
+            artifact: blind-auth-linux-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin: blind-auth
+            artifact: blind-auth-macos-aarch64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            bin: blind-auth
+            artifact: blind-auth-macos-x86_64
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Build release binary
+        run: cargo build --release --target ${{ matrix.target }}
+      - name: Stage artifact
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "release-assets/${{ matrix.artifact }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: release-assets/${{ matrix.artifact }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Package universal MV3 WebExtension and SHA256SUMS
+        run: |
+          (cd extension && zip -r ../dist/blind-auth-extension.zip .)
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          ls -la dist
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          name: "BlindAuth ${{ github.ref_name }}"
+          body: |
+            ## BlindAuth ${{ github.ref_name }}
+
+            **`ssh-agent` for AI browser logins.** Local-first, zero-knowledge Rust MCP & CLI authentication broker connecting Dashlane, 1Password, Bitwarden/Vaultwarden, and KeePassXC to Brave, Chrome, Edge, Arc, and Firefox with zero secrets entering LLM context.
+
+            ### Included Prebuilt Binaries
+            - **Windows x64:** `blind-auth-windows-x86_64.exe`
+            - **macOS Apple Silicon:** `blind-auth-macos-aarch64`
+            - **macOS Intel:** `blind-auth-macos-x86_64`
+            - **Linux x64:** `blind-auth-linux-x86_64`
+            - **Universal MV3 WebExtension (Brave, Chrome, Edge, Arc, Firefox):** `blind-auth-extension.zip`
+            - **Checksums:** `SHA256SUMS.txt`
+
+            ### Highlights
+            - Zero secret bytes in LLM context, JS evaluation, errors, or `audit.jsonl` (memory-zeroized via `secrecy` + `zeroize`)
+            - Pluggable vaults: Dashlane (`dcli`), 1Password (`op`), Bitwarden/Vaultwarden (`bw`), KeePassXC (`keepassxc-cli`), custom `exec` plugins
+            - Two browser drivers: Universal MV3 WebExtension (zero `--remote-debugging` needed) + Direct CDP (`Input.insertText`)
+            - Full modern flow coverage: single/multi-step logins, hidden email toggles, account choosers, Passkey -> TOTP/Email-OTP switching, 4s TOTP expiry guard, pure-Rust IMAPS/Gmail Blind Email-OTP & origin-pinned magic links, and auto "Remember this device"
+            - PSL eTLD+1 anti-phishing origin pinning, wrong-password circuit breaker, anomaly burst brake, and fail-closed CAPTCHA detection
+          files: dist/*
