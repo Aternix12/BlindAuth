@@ -1,0 +1,85 @@
+# BlindAuth configuration
+# Copy to:
+#   Windows: %LOCALAPPDATA%\blind-auth\config.toml
+#   macOS:   ~/Library/Application Support/blind-auth/config.toml
+#   Linux:   ~/.config/blind-auth/config.toml
+# Or run: `blind-auth init-config`
+
+[general]
+# Optional custom path for the redacted JSONL audit log.
+# audit_log_path = "C:\\Users\\<USER>\\AppData\\Local\\blind-auth\\audit.jsonl"
+allow_localhost_http = false
+
+[vaults]
+# Leave empty to auto-detect all installed CLIs (dashlane, onepassword, bitwarden, keepassxc).
+# Or pin specific providers in priority order:
+enabled = []
+
+# Optional explicit binary overrides if not on PATH:
+# dashlane_bin = "C:\\Tools\\dcli.exe"
+# onepassword_bin = "op"
+# bitwarden_bin = "bw"
+# keepassxc_bin = "keepassxc-cli"
+# keepassxc_db = "C:\\Users\\<USER>\\Vault\\passwords.kdbx"
+
+# Optional custom password manager plugin speaking JSON on stdout:
+#   <cmd> list | password <id> | totp <id>
+# exec_provider_cmd = ["python", "C:\\Tools\\my-vault-plugin.py"]
+
+metadata_cache_ttl_secs = 300
+
+[browser]
+# "auto" (tries universal WebExtension bridge first, then Direct CDP), "extension", or "cdp"
+driver = "auto"
+
+# Optional explicit browser profile containing DevToolsActivePort (auto-discovered by default
+# for Brave, Chrome, Edge, Vivaldi, and Chromium):
+# user_data_dir = "C:\\Users\\<USER>\\AppData\\Local\\BraveSoftware\\Brave-Browser\\User Data"
+
+# Optional explicit CDP URL (for Playwright / --remote-debugging-port=9222):
+# browser_url = "http://127.0.0.1:9222"
+
+[security]
+# Full-vault 0-HITL is active across all origins by default.
+# Add wildcard patterns here only if you want specific sites hard-blocked:
+deny_origins = []
+
+# Deterministic zero-friction safeguards against prompt-injection sprees & account lockouts:
+max_logins_per_hour = 25
+max_distinct_origins_in_burst = 4
+burst_window_secs = 120
+min_seconds_between_same_origin = 10
+circuit_breaker_cooldown_secs = 900
+totp_min_remaining_secs = 4
+# Automatically tick "Remember this device / Trust this browser" on login & 2FA forms:
+trust_device_on_2fa = true
+
+# Optional Zero-Knowledge Blind Email-OTP & Magic-Link Reader:
+# Never exposes email contents, codes, or links to the AI agent.
+[email_otp]
+poll_timeout_secs = 30
+poll_interval_ms = 2500
+
+# Option 1: Pure-Rust IMAPS (TLS 993) - works with Gmail/Workspace App Password, Fastmail, Proton Bridge, Outlook, iCloud:
+# [[email_otp.imap_accounts]]
+# host = "imap.gmail.com"
+# port = 993
+# username = "you@example.com"
+# # Store the App Password in Dashlane (recommended) or an environment variable:
+# dashlane_secret_id = "your-dashlane-app-password-uuid"
+# # password_env = "BLIND_AUTH_IMAP_PASSWORD"
+# mailbox = "INBOX"
+
+# Option 2: Gmail REST API (`gmail.readonly` OAuth2 refresh token):
+# [[email_otp.gmail_accounts]]
+# email = "you@example.com"
+# client_id_env = "GMAIL_OAUTH_CLIENT_ID"
+# client_secret_env = "GMAIL_OAUTH_CLIENT_SECRET"
+# refresh_token_env = "GMAIL_OAUTH_REFRESH_TOKEN"
+
+# Option 3: Custom external email reader script (`<cmd> recent <domain> [account]` -> JSON):
+# exec_cmd = ["python", "C:\\Tools\\email-otp-plugin.py"]
+
+# Optional sender domain aliases (if a site sends auth emails via a third-party domain):
+[email_otp.sender_aliases]
+# "xero.com" = ["post.xero.com"]

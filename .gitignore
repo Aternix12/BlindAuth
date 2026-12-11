@@ -1,0 +1,7 @@
+/target
+/extension/dist
+*.log
+audit.jsonl
+config.local.toml
+.DS_Store
+Thumbs.db
