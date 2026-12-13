@@ -266,4 +266,4 @@ BlindAuth/
 
 ## License
 
-MIT License. See [LICENSE](LICENSE). Built by [Aternix](https://www.aternix.com).
+MIT License. See [LICENSE](LICENSE). Built by [Aternix](https://www.aternix.com/software/blind-auth) ([custom software & AI automation](https://www.aternix.com/software)).
