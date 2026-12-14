@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "Universal local-first zero-knowledge blind authentication broker for AI browser agents"
 license = "MIT"
+homepage = "https://www.aternix.com/software/blind-auth"
+repository = "https://github.com/Aternix12/BlindAuth"
+authors = ["Aternix <admin@aternix.com>"]
+keywords = ["mcp", "ai-agents", "security", "password-manager", "browser-automation"]
+categories = ["command-line-utilities", "authentication"]
 
 [[bin]]
 name = "blind-auth"
