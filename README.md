@@ -4,6 +4,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Built%20with-Rust-orange.svg)](https://www.rust-lang.org/)
 [![Protocol: MCP](https://img.shields.io/badge/Protocol-MCP%20%2B%20CLI-00C2A8.svg)](https://modelcontextprotocol.io/)
+[![M8ven Score](https://m8ven.ai/badge/mcp/aternix12-blindauth-pf3ggw?v=e7c948c4f7fd8a8b0f9dcf4f81b06842)](https://m8ven.ai/mcp/aternix12-blindauth-pf3ggw?s=readme)
 
 **`ssh-agent` for AI browser logins.**
 

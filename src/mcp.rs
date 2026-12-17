@@ -97,6 +97,13 @@ fn tool_definitions() -> Value {
         {
             "name": "auth_list_accounts",
             "description": "Inspect the currently open browser tab's real verified origin and return opaque account handles matching that domain from configured local password managers (Dashlane, 1Password, Bitwarden, KeePassXC). Returns zero secrets and only entries matching the active origin.",
+            "annotations": {
+                "title": "List Matching Accounts",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -115,6 +122,13 @@ fn tool_definitions() -> Value {
         {
             "name": "auth_sign_in",
             "description": "Perform an atomic zero-knowledge sign-in on the verified browser tab using an opaque handle from auth_list_accounts. Handles single-step, multi-step (email -> Next -> password), and password-only re-auth forms, plus automatic TOTP 2FA chaining. Secrets are injected directly into the browser and never returned to the agent. Fails closed on CAPTCHA/passkey/device prompts.",
+            "annotations": {
+                "title": "Zero-Knowledge Browser Sign-In",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -142,6 +156,13 @@ fn tool_definitions() -> Value {
         {
             "name": "auth_fill_otp",
             "description": "Fetch a fresh TOTP 2FA code (waiting if <4s remain in the 30s window) and fill single or split 6-digit OTP inputs directly in the verified browser tab. Secret code is never returned to the agent.",
+            "annotations": {
+                "title": "Fill TOTP 2FA Code",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -165,6 +186,13 @@ fn tool_definitions() -> Value {
         {
             "name": "auth_fill_email_otp",
             "description": "Poll configured local email sources (IMAP TLS / Gmail API / exec) for a fresh verification code or origin-pinned magic link sent by the active browser tab's verified domain, and complete the 2FA / magic-link step directly in the browser. Zero email text, codes, or links enter model context.",
+            "annotations": {
+                "title": "Fill Email OTP or Magic Link",
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -193,6 +221,13 @@ fn tool_definitions() -> Value {
         {
             "name": "auth_status",
             "description": "Report connected browser drivers (Universal WebExtension / Direct CDP), detected vault providers, active circuit breakers, and recent redacted audit log entries.",
+            "annotations": {
+                "title": "Broker Health and Audit Status",
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false
+            },
             "inputSchema": {
                 "type": "object",
                 "properties": {

@@ -483,3 +483,108 @@ async fn daemon_ipc_hub_authenticates_and_forwards_extension_commands() {
     ext_task.abort();
     daemon_task.abort();
 }
+
+#[tokio::test]
+async fn mcp_tools_list_annotations_and_remaining_tools_dispatch_cleanly() {
+    let secret_pw = "OTP_TEST_PW_111!";
+    let secret_otp = "654321";
+    let driver = Arc::new(MockDriver::new(
+        "https://accounts.google.com/v3/signin",
+        LoginStatus::NeedsOtp,
+    ));
+    let (broker, _tmp) = make_broker(
+        driver.clone(),
+        secret_pw,
+        Some(secret_otp),
+        SecurityConfig {
+            totp_min_remaining_secs: 0,
+            ..Default::default()
+        },
+        EmailOtpConfig::default(),
+    );
+
+    let tools_resp = handle_rpc_message(&broker, json!({"jsonrpc":"2.0","id":10,"method":"tools/list"}))
+        .await
+        .unwrap();
+    let tools = tools_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 5);
+
+    let expected_annotations = [
+        ("auth_list_accounts", true, false, true, false),
+        ("auth_sign_in", false, false, false, true),
+        ("auth_fill_otp", false, false, false, true),
+        ("auth_fill_email_otp", false, false, false, true),
+        ("auth_status", true, false, true, false),
+    ];
+    for (name, ro, destr, idemp, open_world) in expected_annotations {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"));
+        let ann = &tool["annotations"];
+        assert_eq!(ann["readOnlyHint"], ro, "{name} readOnlyHint");
+        assert_eq!(ann["destructiveHint"], destr, "{name} destructiveHint");
+        assert_eq!(ann["idempotentHint"], idemp, "{name} idempotentHint");
+        assert_eq!(ann["openWorldHint"], open_world, "{name} openWorldHint");
+    }
+
+    let list_resp = handle_rpc_message(
+        &broker,
+        json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"auth_list_accounts","arguments":{}}}),
+    )
+    .await
+    .unwrap();
+    let list_val: serde_json::Value =
+        serde_json::from_str(list_resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let handle = list_val["accounts"][0]["handle"].as_str().unwrap().to_string();
+
+    let otp_resp = handle_rpc_message(
+        &broker,
+        json!({
+            "jsonrpc":"2.0",
+            "id":12,
+            "method":"tools/call",
+            "params":{"name":"auth_fill_otp","arguments":{"handle": handle}}
+        }),
+    )
+    .await
+    .unwrap();
+    let otp_text = otp_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!otp_text.contains(secret_otp));
+    assert!(!otp_text.contains(secret_pw));
+    assert_eq!(
+        driver.captured_otp.lock().unwrap().as_deref(),
+        Some(secret_otp)
+    );
+
+    let email_resp = handle_rpc_message(
+        &broker,
+        json!({
+            "jsonrpc":"2.0",
+            "id":13,
+            "method":"tools/call",
+            "params":{"name":"auth_fill_email_otp","arguments":{"lookback_secs": 30}}
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(email_resp["result"]["isError"], true);
+
+    let status_resp = handle_rpc_message(
+        &broker,
+        json!({
+            "jsonrpc":"2.0",
+            "id":14,
+            "method":"tools/call",
+            "params":{"name":"auth_status","arguments":{"audit_limit": 5}}
+        }),
+    )
+    .await
+    .unwrap();
+    let status_text = status_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(!status_text.contains(secret_pw));
+    assert!(!status_text.contains(secret_otp));
+    let status_val: serde_json::Value = serde_json::from_str(status_text).unwrap();
+    assert!(status_val["available_drivers"].is_array());
+    assert!(status_val["available_vaults"].is_array());
+}
