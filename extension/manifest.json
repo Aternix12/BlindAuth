@@ -1,11 +1,12 @@
 {
   "manifest_version": 3,
   "name": "BlindAuth Bridge",
-  "version": "0.1.0",
+  "version": "0.1.4",
   "description": "Zero-knowledge local bridge between BlindAuth daemon and your live browser (Brave, Chrome, Edge, Arc, Firefox). Secrets never enter AI agent context.",
   "permissions": [
     "tabs",
     "scripting",
+    "webNavigation",
     "nativeMessaging",
     "alarms"
   ],

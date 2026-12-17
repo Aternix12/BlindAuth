@@ -12,13 +12,14 @@ use rand::Rng;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
 /// Internal sanitized metadata returned by a VaultProvider.
 /// Never stores plaintext passwords, OTP seeds, or secret notes.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultEntryMeta {
     pub internal_id: String,
     pub provider: String,
@@ -57,6 +58,80 @@ pub trait VaultProvider: Send + Sync {
     async fn list_metadata(&self) -> AuthResult<Vec<VaultEntryMeta>>;
     async fn fetch_password(&self, internal_id: &str) -> AuthResult<SecretString>;
     async fn fetch_totp(&self, internal_id: &str) -> AuthResult<Option<SecretString>>;
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskProviderCache {
+    saved_unix_secs: u64,
+    entries: Vec<VaultEntryMeta>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct DiskMetadataIndex {
+    providers: HashMap<String, DiskProviderCache>,
+}
+
+fn metadata_cache_path() -> Option<PathBuf> {
+    dirs::data_local_dir().map(|d| d.join("blind-auth").join("metadata_index.json"))
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn load_disk_provider_cache(provider_name: &str) -> Option<(u64, Vec<VaultEntryMeta>)> {
+    let path = metadata_cache_path()?;
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let idx: DiskMetadataIndex = serde_json::from_str(&raw).ok()?;
+    let entry = idx.providers.get(provider_name)?;
+    let age_secs = now_unix_secs().saturating_sub(entry.saved_unix_secs);
+    Some((age_secs, entry.entries.clone()))
+}
+
+fn save_disk_provider_cache(provider_name: &str, entries: &[VaultEntryMeta]) {
+    let Some(path) = metadata_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut idx = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<DiskMetadataIndex>(&s).ok())
+        .unwrap_or_default();
+    idx.providers.insert(
+        provider_name.to_string(),
+        DiskProviderCache {
+            saved_unix_secs: now_unix_secs(),
+            entries: entries.to_vec(),
+        },
+    );
+    if let Ok(json) = serde_json::to_string(&idx) {
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+}
+
+fn clear_disk_provider_cache(provider_name: &str) {
+    let Some(path) = metadata_cache_path() else {
+        return;
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(mut idx) = serde_json::from_str::<DiskMetadataIndex>(&raw) else {
+        return;
+    };
+    if idx.providers.remove(provider_name).is_some() {
+        if let Ok(json) = serde_json::to_string(&idx) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
 }
 
 struct CachedMetadata {
@@ -154,6 +229,7 @@ impl VaultRegistry {
             let res = p.sync().await.map_err(|e| e.to_string());
             if res.is_ok() {
                 self.cache.write().await.remove(p.name());
+                clear_disk_provider_cache(p.name());
             }
             results.push((p.name().to_string(), res));
         }
@@ -287,16 +363,46 @@ impl VaultRegistry {
         &self,
         provider: &Arc<dyn VaultProvider>,
     ) -> AuthResult<Vec<VaultEntryMeta>> {
+        let fresh_ttl = self.cache_ttl.max(Duration::from_secs(600));
+        let stale_ttl_secs: u64 = 3600;
+
         {
             let cache = self.cache.read().await;
             if let Some(entry) = cache.get(provider.name()) {
-                if entry.fetched_at.elapsed() < self.cache_ttl {
+                if entry.fetched_at.elapsed() < fresh_ttl {
                     return Ok(entry.entries.clone());
                 }
             }
         }
 
+        // Cross-process sanitized metadata-only cache (zero secrets: handles/domains/usernames only!)
+        // Cuts cold `blind-auth mcp` `auth_list_accounts` from 14-90s (dcli) down to <5ms!
+        if let Some((age_secs, disk_entries)) = load_disk_provider_cache(provider.name()) {
+            if !disk_entries.is_empty() && age_secs < stale_ttl_secs {
+                self.cache.write().await.insert(
+                    provider.name().to_string(),
+                    CachedMetadata {
+                        fetched_at: Instant::now(),
+                        entries: disk_entries.clone(),
+                    },
+                );
+                // Stale-while-revalidate: sync & refresh in background when older than fresh_ttl
+                // so foreground `auth_sign_in` never blocks on a 15s cloud vault sync!
+                if age_secs >= fresh_ttl.as_secs() {
+                    let prov = Arc::clone(provider);
+                    tokio::spawn(async move {
+                        let _ = prov.sync().await;
+                        if let Ok(fresh) = prov.list_metadata().await {
+                            save_disk_provider_cache(prov.name(), &fresh);
+                        }
+                    });
+                }
+                return Ok(disk_entries);
+            }
+        }
+
         let fresh = provider.list_metadata().await?;
+        save_disk_provider_cache(provider.name(), &fresh);
         self.cache.write().await.insert(
             provider.name().to_string(),
             CachedMetadata {

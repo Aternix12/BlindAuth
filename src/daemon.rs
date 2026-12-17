@@ -183,16 +183,32 @@ async fn handle_connection(stream: TcpStream, state: Arc<Mutex<HubState>>) -> an
 /// Native Messaging Host (`blind-auth nmh`) spawned directly by Brave / Chrome / Edge / Firefox.
 /// Translates Chrome/Firefox 4-byte little-endian length-prefixed JSON stdio <-> local daemon IPC.
 pub async fn run_native_messaging_host(lock_override: Option<PathBuf>) -> anyhow::Result<()> {
-    let lock = loop {
-        if let Some(l) = DaemonLockInfo::load(lock_override.as_deref().and_then(|p| p.to_str())) {
-            break l;
+    let lock_path_str = lock_override.as_deref().and_then(|p| p.to_str());
+    let mut spawned = false;
+    let (lock, stream) = loop {
+        if let Some(l) = DaemonLockInfo::load(lock_path_str) {
+            if let Ok(Ok(s)) = tokio::time::timeout(
+                std::time::Duration::from_millis(600),
+                TcpStream::connect(&l.addr),
+            )
+            .await
+            {
+                break (l, s);
+            }
+            // Stale daemon.lock from a previous boot/crash — remove it so a fresh daemon can start!
+            let stale_path = lock_override
+                .clone()
+                .unwrap_or_else(DaemonLockInfo::default_path);
+            let _ = std::fs::remove_file(&stale_path);
+            spawned = false;
         }
-        // Auto-spawn detached daemon if not running yet
-        spawn_detached_daemon()?;
-        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if !spawned {
+            let _ = spawn_detached_daemon();
+            spawned = true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(350)).await;
     };
 
-    let stream = TcpStream::connect(&lock.addr).await?;
     let (read_half, mut write_half) = stream.into_split();
 
     // Register this NMH process as the active extension bridge
@@ -267,6 +283,15 @@ fn spawn_detached_daemon() -> anyhow::Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_BREAKAWAY_FROM_JOB so Brave's NMH
+        // job object never terminates the shared `blind-auth daemon` when a service worker idles.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    }
     let _ = cmd.spawn()?;
     Ok(())
 }

@@ -127,29 +127,131 @@ function parseOrigin(urlStr, allowLocalhostHttp) {
   return u.origin.toLowerCase();
 }
 
+const MULTI_PART_TLDS = new Set([
+  "com.au", "net.au", "org.au", "gov.au", "edu.au", "asn.au", "id.au",
+  "co.uk", "org.uk", "gov.uk", "ac.uk", "co.nz", "org.nz", "govt.nz",
+  "co.jp", "ne.jp", "or.jp", "co.kr", "com.br", "com.mx", "com.sg",
+  "com.hk", "com.tw", "com.cn", "co.in", "co.za", "com.my", "com.ph",
+]);
+
+function registrableDomain(hostname) {
+  const host = String(hostname || "").toLowerCase().replace(/\.$/, "");
+  const parts = host.split(".").filter(Boolean);
+  if (parts.length <= 2) return host;
+  const last2 = parts.slice(-2).join(".");
+  if (MULTI_PART_TLDS.has(last2) && parts.length >= 3) {
+    return parts.slice(-3).join(".");
+  }
+  return last2;
+}
+
 function verifyTabOrigin(tabUrl, expectedOrigin, expectedHost, allowLocalhostHttp) {
   const actualOrigin = parseOrigin(tabUrl, allowLocalhostHttp);
   const expectedNorm = String(expectedOrigin || "").toLowerCase();
   if (actualOrigin === expectedNorm) return actualOrigin;
-  // Allow same-registrable-domain step transition on exact expected host suffix
+  // Allow same-registrable-domain step transition & same-site auth iframes
+  // (e.g. `idmsa.apple.com` embedded inside `business.apple.com` -> both `apple.com`!).
   const actualHost = new URL(tabUrl).hostname.toLowerCase();
-  if (
-    expectedHost &&
-    (actualHost === expectedHost.toLowerCase() ||
-      actualHost.endsWith("." + expectedHost.toLowerCase()))
-  ) {
-    return actualOrigin;
+  const refHost = (
+    expectedHost ||
+    (() => {
+      try {
+        return new URL(expectedNorm).hostname;
+      } catch {
+        return "";
+      }
+    })()
+  ).toLowerCase();
+  if (refHost) {
+    if (actualHost === refHost || actualHost.endsWith("." + refHost)) {
+      return actualOrigin;
+    }
+    const actualSite = registrableDomain(actualHost);
+    const refSite = registrableDomain(refHost);
+    if (actualSite && refSite && actualSite === refSite) {
+      return actualOrigin;
+    }
   }
   throw new Error(`Origin mismatch: active tab ${actualOrigin} != expected ${expectedNorm}`);
 }
 
-async function execTopFrame(tabId, func, args) {
+async function execFrame(tabId, frameId, func, args) {
   const results = await api.scripting.executeScript({
-    target: { tabId, frameIds: [0] },
+    target: { tabId, frameIds: [frameId] },
     func,
     args,
   });
   return results && results[0] ? results[0].result : null;
+}
+
+// Probe frame 0 first, then verified same-site child iframes (e.g. idmsa.apple.com inside
+// business.apple.com). Uses webNavigation.getAllFrames so foreign chrome-extension:// subframes
+// (e.g. Dashlane) are skipped cleanly instead of throwing `Cannot access a chrome-extension:// URL`!
+async function resolveAuthFrame(tabId, expectedOrigin, expectedHost, allowLocalhostHttp) {
+  const topState = await execFrame(tabId, 0, domProbeAndFillStep, [{ mode: "probe_only" }]);
+  if (
+    topState &&
+    (topState.hasPassword ||
+      topState.hasUsername ||
+      topState.hasOtp ||
+      topState.hasEmailOtpPrompt ||
+      topState.hasChallenge)
+  ) {
+    return { frameId: 0, state: topState };
+  }
+
+  // Preferred path: enumerate frames individually via webNavigation so foreign extension iframes
+  // never poison the executeScript call!
+  if (api.webNavigation && api.webNavigation.getAllFrames) {
+    try {
+      const frames = await api.webNavigation.getAllFrames({ tabId });
+      for (const f of frames || []) {
+        if (!f || f.frameId === 0 || !f.url) continue;
+        if (!f.url.startsWith("https://") && !(allowLocalhostHttp && f.url.startsWith("http://"))) {
+          continue;
+        }
+        try {
+          verifyTabOrigin(f.url, expectedOrigin, expectedHost, allowLocalhostHttp);
+        } catch {
+          continue;
+        }
+        try {
+          const st = await execFrame(tabId, f.frameId, domProbeAndFillStep, [{ mode: "probe_only" }]);
+          if (st && (st.hasPassword || st.hasUsername || st.hasOtp || st.hasEmailOtpPrompt || st.hasChallenge)) {
+            return { frameId: f.frameId, state: st };
+          }
+        } catch {
+          continue;
+        }
+      }
+      return { frameId: 0, state: topState };
+    } catch {
+      // Fall through to allFrames fallback
+    }
+  }
+
+  try {
+    const allRes = await api.scripting.executeScript({
+      target: { tabId, allFrames: true },
+      func: domProbeAndFillStep,
+      args: [{ mode: "probe_only" }],
+    });
+    for (const item of allRes || []) {
+      if (!item || item.frameId === 0 || !item.result || !item.result.frameUrl) continue;
+      try {
+        verifyTabOrigin(item.result.frameUrl, expectedOrigin, expectedHost, allowLocalhostHttp);
+      } catch {
+        continue;
+      }
+      const st = item.result;
+      if (st.hasPassword || st.hasUsername || st.hasOtp || st.hasEmailOtpPrompt || st.hasChallenge) {
+        return { frameId: item.frameId, state: st };
+      }
+    }
+  } catch {
+    // Fall back to top frame state
+  }
+  return { frameId: 0, state: topState };
 }
 
 async function fillLogin({
@@ -165,9 +267,12 @@ async function fillLogin({
   let tab = await api.tabs.get(numericTabId);
   verifyTabOrigin(tab.url, expectedOrigin, expectedHost, allowLocalhostHttp);
 
-  let state = await execTopFrame(numericTabId, domProbeAndFillStep, [
-    { mode: "probe_only" },
-  ]);
+  let { frameId, state } = await resolveAuthFrame(
+    numericTabId,
+    expectedOrigin,
+    expectedHost,
+    allowLocalhostHttp
+  );
 
   if (!state) {
     throw new Error("Could not inspect top frame DOM");
@@ -175,7 +280,7 @@ async function fillLogin({
 
   // Expand hidden email-login button or account chooser row if needed
   if (!state.hasPassword && !state.hasUsername && !state.hasOtp && !state.hasChallenge) {
-    const toggled = await execTopFrame(numericTabId, domProbeAndFillStep, [
+    const toggled = await execFrame(numericTabId, frameId, domProbeAndFillStep, [
       { mode: "click_chooser", username: username || "" },
     ]);
     if (toggled && toggled.clicked) {
@@ -183,7 +288,12 @@ async function fillLogin({
         await sleep(350);
         tab = await api.tabs.get(numericTabId);
         verifyTabOrigin(tab.url, expectedOrigin, expectedHost, allowLocalhostHttp);
-        state = await execTopFrame(numericTabId, domProbeAndFillStep, [{ mode: "probe_only" }]);
+        ({ frameId, state } = await resolveAuthFrame(
+          numericTabId,
+          expectedOrigin,
+          expectedHost,
+          allowLocalhostHttp
+        ));
         if (state && (state.hasPassword || state.hasUsername || state.hasOtp || state.hasChallenge)) {
           break;
         }
@@ -201,7 +311,7 @@ async function fillLogin({
 
   // Handle multi-step login (email/username -> Next -> password / email-otp)
   if (state.hasUsername && !state.hasPassword) {
-    await execTopFrame(numericTabId, domProbeAndFillStep, [
+    await execFrame(numericTabId, frameId, domProbeAndFillStep, [
       { mode: "fill_username", username: username || "", trustDevice },
     ]);
 
@@ -209,9 +319,18 @@ async function fillLogin({
       await sleep(400);
       tab = await api.tabs.get(numericTabId);
       verifyTabOrigin(tab.url, expectedOrigin, expectedHost, allowLocalhostHttp);
-      state = await execTopFrame(numericTabId, domProbeAndFillStep, [
-        { mode: "probe_only" },
-      ]);
+      try {
+        state = await execFrame(numericTabId, frameId, domProbeAndFillStep, [
+          { mode: "probe_only" },
+        ]);
+      } catch {
+        ({ frameId, state } = await resolveAuthFrame(
+          numericTabId,
+          expectedOrigin,
+          expectedHost,
+          allowLocalhostHttp
+        ));
+      }
       if (state && (state.hasPassword || state.hasChallenge || state.hasOtp || state.hasEmailOtpPrompt || state.hasError)) {
         break;
       }
@@ -258,7 +377,7 @@ async function fillLogin({
     return {
       status: "no_login_form",
       landedUrl: tab.url,
-      detail: "No visible password field found in verified top frame",
+      detail: "No visible password field found in verified top frame or same-site login iframe",
     };
   }
 
@@ -268,13 +387,16 @@ async function fillLogin({
 
   tab = await api.tabs.get(numericTabId);
   verifyTabOrigin(tab.url, expectedOrigin, expectedHost, allowLocalhostHttp);
+  if (frameId !== 0 && state.frameUrl) {
+    verifyTabOrigin(state.frameUrl, expectedOrigin, expectedHost, allowLocalhostHttp);
+  }
   const preSubmitUrl = tab.url;
 
-  await execTopFrame(numericTabId, domProbeAndFillStep, [
+  await execFrame(numericTabId, frameId, domProbeAndFillStep, [
     { mode: "fill_password", username: username || "", password: password || "", trustDevice },
   ]);
 
-  return waitForPostSubmit(numericTabId, preSubmitUrl, true);
+  return waitForPostSubmit(numericTabId, frameId, preSubmitUrl, true);
 }
 
 async function fillOtp({ tabId, expectedOrigin, expectedHost, allowLocalhostHttp, otp, trustDevice = true }) {
@@ -282,9 +404,12 @@ async function fillOtp({ tabId, expectedOrigin, expectedHost, allowLocalhostHttp
   const tab = await api.tabs.get(numericTabId);
   verifyTabOrigin(tab.url, expectedOrigin, expectedHost, allowLocalhostHttp);
 
-  const state = await execTopFrame(numericTabId, domProbeAndFillStep, [
-    { mode: "probe_only" },
-  ]);
+  const { frameId, state } = await resolveAuthFrame(
+    numericTabId,
+    expectedOrigin,
+    expectedHost,
+    allowLocalhostHttp
+  );
   if (!state) {
     throw new Error("Could not inspect top frame DOM for OTP");
   }
@@ -303,11 +428,11 @@ async function fillOtp({ tabId, expectedOrigin, expectedHost, allowLocalhostHttp
     };
   }
 
-  await execTopFrame(numericTabId, domProbeAndFillStep, [
+  await execFrame(numericTabId, frameId, domProbeAndFillStep, [
     { mode: "fill_otp", otp: otp || "", trustDevice },
   ]);
 
-  return waitForPostSubmit(numericTabId, tab.url, false);
+  return waitForPostSubmit(numericTabId, frameId, tab.url, false);
 }
 
 async function switch2faMethod({ tabId, expectedOrigin, expectedHost, allowLocalhostHttp, preferTotp, preferEmail }) {
@@ -315,11 +440,16 @@ async function switch2faMethod({ tabId, expectedOrigin, expectedHost, allowLocal
   let tab = await api.tabs.get(numericTabId);
   verifyTabOrigin(tab.url, expectedOrigin, expectedHost, allowLocalhostHttp);
 
-  const initial = await execTopFrame(numericTabId, domProbeAndFillStep, [{ mode: "probe_only" }]);
+  let { frameId, state: initial } = await resolveAuthFrame(
+    numericTabId,
+    expectedOrigin,
+    expectedHost,
+    allowLocalhostHttp
+  );
   if (!initial || initial.hasCaptcha) return null;
 
   for (let step = 0; step < 2; step++) {
-    const res = await execTopFrame(numericTabId, domProbeAndFillStep, [
+    const res = await execFrame(numericTabId, frameId, domProbeAndFillStep, [
       { mode: "switch_2fa", preferTotp: Boolean(preferTotp), preferEmail: Boolean(preferEmail) },
     ]);
     if (!res || !res.clicked) break;
@@ -327,7 +457,7 @@ async function switch2faMethod({ tabId, expectedOrigin, expectedHost, allowLocal
       await sleep(350);
       tab = await api.tabs.get(numericTabId);
       verifyTabOrigin(tab.url, expectedOrigin, expectedHost, allowLocalhostHttp);
-      const st = await execTopFrame(numericTabId, domProbeAndFillStep, [{ mode: "probe_only" }]);
+      const st = await execFrame(numericTabId, frameId, domProbeAndFillStep, [{ mode: "probe_only" }]);
       if (st && st.hasOtp && !st.hasEmailOtpPrompt) {
         return { status: "needs_otp", landedUrl: tab.url, detail: "Switched 2FA method to authenticator app" };
       }
@@ -344,7 +474,7 @@ async function navigateMagicLink({ tabId, expectedOrigin, expectedHost, allowLoc
   verifyTabOrigin(url, expectedOrigin, expectedHost, allowLocalhostHttp);
   const startTab = await api.tabs.get(numericTabId);
   await api.tabs.update(numericTabId, { url });
-  return waitForPostSubmit(numericTabId, startTab.url, false);
+  return waitForPostSubmit(numericTabId, 0, startTab.url, false);
 }
 
 function classify2faUrl(urlStr) {
@@ -361,12 +491,12 @@ function classify2faUrl(urlStr) {
   return null;
 }
 
-async function waitForPostSubmit(tabId, startUrl, wasPasswordStep) {
+async function waitForPostSubmit(tabId, frameId, startUrl, wasPasswordStep) {
   const strip = (u) => (u || "").split("#")[0].split("?")[0];
   let lastUrl = startUrl;
 
   for (let i = 0; i < 16; i++) {
-    await sleep(450);
+    await sleep(300);
     let tab;
     try {
       tab = await api.tabs.get(tabId);
@@ -377,8 +507,15 @@ async function waitForPostSubmit(tabId, startUrl, wasPasswordStep) {
 
     let state = null;
     try {
-      state = await execTopFrame(tabId, domProbeAndFillStep, [{ mode: "probe_only" }]);
+      state = await execFrame(tabId, frameId, domProbeAndFillStep, [{ mode: "probe_only" }]);
     } catch {
+      if (frameId !== 0) {
+        return {
+          status: "authenticated",
+          landedUrl: lastUrl,
+          detail: "Embedded login iframe closed after authentication",
+        };
+      }
       continue;
     }
     if (!state) continue;
@@ -433,6 +570,21 @@ async function waitForPostSubmit(tabId, startUrl, wasPasswordStep) {
         detail: "Navigated away from login form",
       };
     }
+    if (
+      wasPasswordStep &&
+      i >= 2 &&
+      !state.hasPassword &&
+      !state.hasOtp &&
+      !state.hasEmailOtpPrompt &&
+      !state.hasChallenge &&
+      !state.hasError
+    ) {
+      return {
+        status: "authenticated",
+        landedUrl: lastUrl,
+        detail: "Login form cleared",
+      };
+    }
     if (!wasPasswordStep && !state.hasOtp && !state.hasPassword && !state.hasEmailOtpPrompt) {
       return {
         status: "authenticated",
@@ -453,10 +605,13 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-// Self-contained isolated-world function executed strictly in frame 0 (top frame).
-function domProbeAndFillStep(req) {
+// Self-contained isolated-world function executed in verified top frame or same-site login iframe.
+async function domProbeAndFillStep(req) {
+  const waitMs = (ms) => new Promise((r) => setTimeout(r, ms));
   const isVisible = (el) => {
-    if (!el || el.disabled || el.getAttribute("aria-hidden") === "true") return false;
+    if (!el || el.disabled || el.getAttribute("aria-hidden") === "true" || el.getAttribute("aria-disabled") === "true") {
+      return false;
+    }
     const style = window.getComputedStyle(el);
     if (
       !style ||
@@ -470,7 +625,7 @@ function domProbeAndFillStep(req) {
     return r.width > 4 && r.height > 4;
   };
 
-  // Framework-safe native value setter (React, Vue, Angular, Lit, Google Wiz)
+  // Framework-safe native value setter (React, Vue, Angular, Lit, Ember/Apple idmsa, Google Wiz)
   const setNativeValue = (el, val) => {
     el.focus();
     const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
@@ -479,8 +634,12 @@ function domProbeAndFillStep(req) {
     } else {
       el.value = val;
     }
-    el.dispatchEvent(new InputEvent("input", { bubbles: true, data: val, inputType: "insertText" }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "a", bubbles: true, composed: true }));
+    el.dispatchEvent(
+      new InputEvent("input", { bubbles: true, composed: true, data: val, inputType: "insertText" })
+    );
+    el.dispatchEvent(new KeyboardEvent("keyup", { key: "a", bubbles: true, composed: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
   };
 
   const inputs = Array.from(document.querySelectorAll("input")).filter(isVisible);
@@ -524,7 +683,7 @@ function domProbeAndFillStep(req) {
         t === "email" ||
         ac.includes("username") ||
         ac.includes("email") ||
-        /\b(email|user|login|identifier|account)\b/.test(meta)
+        /(email|user|login|identifier|account|apple.?id)/i.test(meta)
       );
     }) ||
     (pwInput
@@ -537,33 +696,103 @@ function domProbeAndFillStep(req) {
       : null);
 
   const scope = (pwInput && pwInput.form) || (userInput && userInput.form) || document;
-  const buttons = Array.from(
-    scope.querySelectorAll('button, input[type="submit"], [role="button"]')
-  ).filter(isVisible);
-  const submitBtn =
-    buttons.find((b) => (b.type || "").toLowerCase() === "submit") ||
-    buttons.find((b) =>
-      /^(next|sign in|log in|login|continue|verify|submit|confirm)$/i.test(
-        (b.innerText || b.value || b.getAttribute("aria-label") || "").trim()
-      )
-    ) ||
-    buttons.find((b) =>
-      /(sign in|log in|next|continue|verify)/i.test(
-        (b.innerText || b.value || b.getAttribute("aria-label") || "").trim()
-      )
-    );
+  const btnLabel = (b) =>
+    (b.innerText || b.value || b.getAttribute("aria-label") || b.id || "").replace(/\s+/g, " ").trim();
+  const isBtnEnabled = (el) => {
+    if (!el) return false;
+    if (el.disabled) return false;
+    if (el.getAttribute("aria-disabled") === "true") return false;
+    if (el.classList && (el.classList.contains("disabled") || el.classList.contains("disable"))) {
+      return false;
+    }
+    return true;
+  };
+  const findSubmitBtn = (requireEnabled = true) => {
+    // Re-query live DOM after filling inputs (Apple idmsa `#sign-in` & React/Ember buttons often
+    // stay disabled/hidden until input/keyup events settle!)
+    const ok = (el) => Boolean(el) && isVisible(el) && (!requireEnabled || isBtnEnabled(el));
+    const explicit = [
+      document.querySelector("button#sign-in"),
+      document.querySelector("#sign-in"),
+      document.querySelector("#sign-in-button"),
+      document.querySelector('button[data-testid="sign-in"]'),
+    ].find(ok);
+    if (explicit) return explicit;
 
-  const submitNow = (fallbackInput) => {
-    if (submitBtn) {
-      submitBtn.click();
+    const scopedBtns = Array.from(
+      scope.querySelectorAll('button, input[type="submit"], [role="button"]')
+    ).filter(ok);
+    const allBtns =
+      scope === document
+        ? scopedBtns
+        : Array.from(
+            document.querySelectorAll('button, input[type="submit"], [role="button"]')
+          ).filter(ok);
+
+    for (const pool of [scopedBtns, allBtns]) {
+      const hit =
+        pool.find((b) => (b.type || "").toLowerCase() === "submit") ||
+        pool.find((b) =>
+          /^(next|sign in|sign-in|log in|login|continue|verify|submit|confirm)$/i.test(btnLabel(b))
+        ) ||
+        pool.find((b) => /(sign.?in|log.?in|next|continue|verify)/i.test(btnLabel(b)));
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  const clickRealistic = (el) => {
+    const r = el.getBoundingClientRect();
+    const cx = r.left + r.width / 2;
+    const cy = r.top + r.height / 2;
+    const opts = { bubbles: true, cancelable: true, composed: true, view: window, clientX: cx, clientY: cy, button: 0, buttons: 1 };
+    el.focus();
+    el.dispatchEvent(new PointerEvent("pointerdown", { ...opts, pointerId: 1, pointerType: "mouse", isPrimary: true }));
+    el.dispatchEvent(new MouseEvent("mousedown", opts));
+    el.dispatchEvent(new PointerEvent("pointerup", { ...opts, pointerId: 1, pointerType: "mouse", isPrimary: true, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent("mouseup", { ...opts, buttons: 0 }));
+    el.click();
+  };
+
+  const pressEnter = (el) => {
+    if (!el) return;
+    el.focus();
+    for (const evType of ["keydown", "keypress", "keyup"]) {
+      el.dispatchEvent(
+        new KeyboardEvent(evType, { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true, composed: true })
+      );
+    }
+  };
+
+  const submitNow = async (fallbackInput) => {
+    // Wait up to ~1.2s for Apple idmsa `#sign-in` / Ember / React submit buttons to become ENABLED
+    let btn = null;
+    for (let attempt = 0; attempt < 12; attempt++) {
+      await waitMs(attempt === 0 ? 120 : 100);
+      btn = findSubmitBtn(true);
+      if (btn) break;
+    }
+    if (!btn) {
+      btn = findSubmitBtn(false);
+    }
+    if (btn) {
+      clickRealistic(btn);
+      // Apple idmsa `#sign-in` sometimes stays enabled if its handler expects Enter or a second click after blur
+      await waitMs(220);
+      const stillIdle = btn.isConnected && isVisible(btn) && isBtnEnabled(btn) && !btn.classList.contains("loading");
+      if (stillIdle) {
+        if (fallbackInput) pressEnter(fallbackInput);
+        await waitMs(120);
+        if (btn.isConnected && isVisible(btn) && isBtnEnabled(btn)) {
+          btn.click();
+        }
+      }
     } else if (fallbackInput && fallbackInput.form) {
       fallbackInput.form.requestSubmit
         ? fallbackInput.form.requestSubmit()
         : fallbackInput.form.submit();
     } else if (fallbackInput) {
-      fallbackInput.dispatchEvent(
-        new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, bubbles: true })
-      );
+      pressEnter(fallbackInput);
     }
   };
 
@@ -655,7 +884,7 @@ function domProbeAndFillStep(req) {
       setNativeValue(userInput, req.username);
     }
     tickTrust();
-    submitNow(userInput);
+    await submitNow(userInput);
     return { ok: true };
   }
 
@@ -665,7 +894,7 @@ function domProbeAndFillStep(req) {
     }
     setNativeValue(pwInput, req.password);
     tickTrust();
-    submitNow(pwInput);
+    await submitNow(pwInput);
     return { ok: true };
   }
 
@@ -676,10 +905,10 @@ function domProbeAndFillStep(req) {
       for (let i = 0; i < Math.min(splitOtp.length, code.length); i++) {
         setNativeValue(splitOtp[i], code[i]);
       }
-      submitNow(splitOtp[splitOtp.length - 1]);
+      await submitNow(splitOtp[splitOtp.length - 1]);
     } else if (otpInput) {
       setNativeValue(otpInput, code);
-      submitNow(otpInput);
+      await submitNow(otpInput);
     }
     return { ok: true };
   }
@@ -729,6 +958,7 @@ function domProbeAndFillStep(req) {
   }
 
   return {
+    frameUrl: window.location.href,
     hasUsername: Boolean(userInput),
     hasPassword: Boolean(pwInput),
     passwordIsVisibleText,

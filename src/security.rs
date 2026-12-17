@@ -110,6 +110,40 @@ impl VerifiedOrigin {
         Ok(())
     }
 
+    /// Verify that an embedded login iframe (e.g. `https://idmsa.apple.com` inside
+    /// `https://businessconnect.apple.com`) is strictly HTTPS and shares the exact same
+    /// PSL-verified registrable domain (eTLD+1) as the top frame.
+    ///
+    /// Opaque frames (`about:`, `data:`, `blob:`), insecure `http://` frames, IP/localhost mismatches,
+    /// third-party domains, and multi-tenant public-suffix siblings (`attacker.netlify.app` vs
+    /// `aternix.netlify.app`) are always rejected.
+    pub fn verify_same_site_frame_origin(
+        &self,
+        frame_url: &str,
+        allow_localhost_http: bool,
+    ) -> AuthResult<Self> {
+        if frame_url.starts_with("about:")
+            || frame_url.starts_with("data:")
+            || frame_url.starts_with("blob:")
+            || frame_url.starts_with("javascript:")
+            || frame_url.starts_with("chrome-extension:")
+        {
+            return Err(AuthError::OriginMismatch(format!(
+                "refusing opaque/sandboxed iframe url: {frame_url}"
+            )));
+        }
+        let frame_origin = Self::parse(frame_url, allow_localhost_http)?;
+        if frame_origin.canonical == self.canonical || self.matches_vault_domain(&frame_origin.host)
+        {
+            Ok(frame_origin)
+        } else {
+            Err(AuthError::OriginMismatch(format!(
+                "cross-site iframe rejected: iframe {} != top frame {}",
+                frame_origin.canonical, self.canonical
+            )))
+        }
+    }
+
     /// Match against a policy wildcard pattern like `https://*.commbank.com.au` or `*.evil.com` or `https://app.dashlane.com`.
     pub fn matches_pattern(&self, pattern: &str) -> bool {
         let pat = pattern.trim().to_ascii_lowercase();
@@ -298,6 +332,28 @@ mod tests {
         let au_site = VerifiedOrigin::parse("https://portal.aternix.com.au/login", false).unwrap();
         assert!(au_site.matches_vault_domain("aternix.com.au"));
         assert!(!au_site.matches_vault_domain("other.com.au"));
+
+        // Verified same-site iframe auth (e.g. Apple Business -> idmsa.apple.com)
+        let apple_biz =
+            VerifiedOrigin::parse("https://businessconnect.apple.com/signin", false).unwrap();
+        assert!(apple_biz
+            .verify_same_site_frame_origin(
+                "https://idmsa.apple.com/appleauth/auth/authorize/signin",
+                false
+            )
+            .is_ok());
+        assert!(apple_biz
+            .verify_same_site_frame_origin("https://apple.com.evil.net/signin", false)
+            .is_err());
+        assert!(apple_biz
+            .verify_same_site_frame_origin("http://idmsa.apple.com/signin", false)
+            .is_err());
+        assert!(apple_biz
+            .verify_same_site_frame_origin("about:blank", false)
+            .is_err());
+        assert!(tenant_a
+            .verify_same_site_frame_origin("https://attacker.netlify.app/login", false)
+            .is_err());
     }
 
     #[test]

@@ -121,10 +121,10 @@ impl BrowserDriver for CdpDriver {
     ) -> AuthResult<LoginOutcome> {
         let mut slot = self.conn.lock().await;
         let client = self.ensure_client(&mut slot).await?;
-        let session_id = client.attach_target(target_id).await?;
-        client.enable_session_domains(&session_id).await;
+        let top_session_id = client.attach_target(target_id).await?;
+        client.enable_session_domains(&top_session_id).await;
 
-        let initial_url = client.get_top_frame_url(&session_id).await?;
+        let initial_url = client.get_top_frame_url(&top_session_id).await?;
         let verified = VerifiedOrigin::parse(&initial_url, allow_localhost_http)?;
         if verified.canonical != expected_origin.canonical {
             return Err(AuthError::OriginMismatch(format!(
@@ -133,30 +133,34 @@ impl BrowserDriver for CdpDriver {
             )));
         }
 
-        // Step 1: Probe visible form state (zero secrets sent to JS!)
-        let mut probe = client.probe_form(&session_id).await?;
+        // Step 1: Probe visible form state in top frame OR a verified same-site login iframe/OOPIF
+        // (e.g. `https://idmsa.apple.com` embedded inside `https://businessconnect.apple.com`).
+        let (mut form_session_id, mut probe) = client
+            .resolve_form_session(&top_session_id, expected_origin, allow_localhost_http)
+            .await?;
 
-        // Step 1a: If the site hides the email/password form behind a "Log in with email" or
-        // "Use password" chooser (e.g. Netlify, Notion, Linear, Figma) OR shows an account picker
-        // containing `username`, click it first and wait for the actual form to appear.
+        // Step 1a: If the site hides the email/password form behind a "Log in with email",
+        // "Continue with Password", or account picker row, click it first and wait for the form.
         if !probe.has_password && !probe.has_username && !probe.has_otp && !probe.has_challenge {
-            let clicked_chooser = if !username.is_empty() {
-                client
-                    .try_click_account_or_email_toggle(&session_id, username)
-                    .await
-                    .unwrap_or(false)
-            } else {
-                client
-                    .try_click_account_or_email_toggle(&session_id, "")
-                    .await
-                    .unwrap_or(false)
-            };
+            let clicked_chooser = client
+                .try_click_account_or_email_toggle(&form_session_id, username)
+                .await
+                .unwrap_or(false)
+                || (form_session_id != top_session_id
+                    && client
+                        .try_click_account_or_email_toggle(&top_session_id, username)
+                        .await
+                        .unwrap_or(false));
             if clicked_chooser {
                 for _ in 0..15 {
                     sleep(Duration::from_millis(350)).await;
-                    let cur_url = client.get_top_frame_url(&session_id).await?;
+                    let cur_url = client.get_top_frame_url(&top_session_id).await?;
                     verify_same_or_related_origin(&cur_url, expected_origin, allow_localhost_http)?;
-                    probe = client.probe_form(&session_id).await?;
+                    let (sid, p) = client
+                        .resolve_form_session(&top_session_id, expected_origin, allow_localhost_http)
+                        .await?;
+                    form_session_id = sid;
+                    probe = p;
                     if probe.has_password || probe.has_username || probe.has_otp || probe.has_challenge {
                         break;
                     }
@@ -165,9 +169,9 @@ impl BrowserDriver for CdpDriver {
         }
 
         if probe.has_challenge {
-            let _ = client.cleanup_markers(&session_id).await;
+            let _ = client.cleanup_markers(&form_session_id).await;
             let landed = client
-                .get_top_frame_url(&session_id)
+                .get_top_frame_url(&top_session_id)
                 .await
                 .unwrap_or(initial_url);
             return Ok(LoginOutcome {
@@ -183,20 +187,50 @@ impl BrowserDriver for CdpDriver {
         if probe.has_username && !probe.has_password {
             if !username.is_empty() && probe.username_needs_fill {
                 client
-                    .focus_and_insert_text(&session_id, r#"[data-ba-role="username"]"#, username)
+                    .focus_and_insert_text(&form_session_id, r#"[data-ba-role="username"]"#, username)
                     .await?;
             }
             if trust_device {
-                let _ = client.tick_trust_device_checkbox(&session_id).await;
+                let _ = client.tick_trust_device_checkbox(&form_session_id).await;
             }
-            client.submit_form(&session_id).await?;
+            client
+                .submit_form(&form_session_id, form_session_id != top_session_id)
+                .await?;
 
             let mut transitioned = false;
+            let mut clicked_pw_toggle = false;
             for _ in 0..20 {
                 sleep(Duration::from_millis(400)).await;
-                let cur_url = client.get_top_frame_url(&session_id).await?;
+                let cur_url = client.get_top_frame_url(&top_session_id).await?;
                 verify_same_or_related_origin(&cur_url, expected_origin, allow_localhost_http)?;
-                probe = client.probe_form(&session_id).await?;
+                let (sid, p) = match client.probe_form(&form_session_id).await {
+                    Ok(p) => (form_session_id.clone(), p),
+                    Err(_) => {
+                        client
+                            .resolve_form_session(
+                                &top_session_id,
+                                expected_origin,
+                                allow_localhost_http,
+                            )
+                            .await?
+                    }
+                };
+                form_session_id = sid;
+                probe = p;
+
+                // Sites like Apple ID (`idmsa.apple.com`) sometimes show a "Continue with Password"
+                // button after the email step before revealing the password input.
+                if !probe.has_password && !probe.has_error && !clicked_pw_toggle {
+                    if client
+                        .try_click_password_option(&form_session_id)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        clicked_pw_toggle = true;
+                        continue;
+                    }
+                }
+
                 if probe.has_password
                     || probe.has_challenge
                     || probe.has_otp
@@ -209,12 +243,12 @@ impl BrowserDriver for CdpDriver {
             }
 
             let landed = client
-                .get_top_frame_url(&session_id)
+                .get_top_frame_url(&top_session_id)
                 .await
                 .unwrap_or_else(|_| initial_url.clone());
 
             if probe.has_email_otp_prompt && !probe.has_password {
-                let _ = client.cleanup_markers(&session_id).await;
+                let _ = client.cleanup_markers(&form_session_id).await;
                 return Ok(LoginOutcome {
                     status: LoginStatus::NeedsEmailOtp,
                     landed_url: landed,
@@ -222,7 +256,7 @@ impl BrowserDriver for CdpDriver {
                 });
             }
             if probe.has_challenge {
-                let _ = client.cleanup_markers(&session_id).await;
+                let _ = client.cleanup_markers(&form_session_id).await;
                 return Ok(LoginOutcome {
                     status: LoginStatus::NeedsHumanChallenge,
                     landed_url: landed,
@@ -232,7 +266,7 @@ impl BrowserDriver for CdpDriver {
                 });
             }
             if probe.has_error && !probe.has_password {
-                let _ = client.cleanup_markers(&session_id).await;
+                let _ = client.cleanup_markers(&form_session_id).await;
                 return Ok(LoginOutcome {
                     status: LoginStatus::InvalidCredentials,
                     landed_url: landed,
@@ -242,7 +276,7 @@ impl BrowserDriver for CdpDriver {
                 });
             }
             if !transitioned && !probe.has_password {
-                let _ = client.cleanup_markers(&session_id).await;
+                let _ = client.cleanup_markers(&form_session_id).await;
                 return Ok(LoginOutcome {
                     status: LoginStatus::NoLoginForm,
                     landed_url: landed,
@@ -252,9 +286,9 @@ impl BrowserDriver for CdpDriver {
         }
 
         if !probe.has_password {
-            let _ = client.cleanup_markers(&session_id).await;
+            let _ = client.cleanup_markers(&form_session_id).await;
             let cur_url = client
-                .get_top_frame_url(&session_id)
+                .get_top_frame_url(&top_session_id)
                 .await
                 .unwrap_or(initial_url);
             if probe.has_email_otp_prompt {
@@ -274,46 +308,59 @@ impl BrowserDriver for CdpDriver {
             return Ok(LoginOutcome {
                 status: LoginStatus::NoLoginForm,
                 landed_url: cur_url,
-                detail: "No visible password field found in verified top frame".into(),
+                detail: "No visible password field found in verified top frame or same-site login iframe".into(),
             });
         }
 
         if probe.password_is_visible_text {
-            let _ = client.cleanup_markers(&session_id).await;
+            let _ = client.cleanup_markers(&form_session_id).await;
             return Err(AuthError::PolicyDenied(
                 "refusing to fill password into a non-masked text field (Show password may be enabled)".into(),
             ));
         }
 
-        // Re-verify real top-frame origin right before touching password bytes
-        let pre_pw_url = client.get_top_frame_url(&session_id).await?;
+        // Re-verify real top-frame origin AND iframe origin (if inside OOPIF) right before touching password bytes!
+        let pre_pw_url = client.get_top_frame_url(&top_session_id).await?;
         verify_same_or_related_origin(&pre_pw_url, expected_origin, allow_localhost_http)?;
+        if form_session_id != top_session_id {
+            let iframe_url = client.get_top_frame_url(&form_session_id).await?;
+            expected_origin.verify_same_site_frame_origin(&iframe_url, allow_localhost_http)?;
+        }
 
         if probe.has_username && !username.is_empty() && probe.username_needs_fill {
             client
-                .focus_and_insert_text(&session_id, r#"[data-ba-role="username"]"#, username)
+                .focus_and_insert_text(&form_session_id, r#"[data-ba-role="username"]"#, username)
                 .await?;
         }
 
         if trust_device {
-            let _ = client.tick_trust_device_checkbox(&session_id).await;
+            let _ = client.tick_trust_device_checkbox(&form_session_id).await;
         }
 
         // Native CDP `DOM.focus` + `Input.insertText` -> password never enters JS evaluation!
         client
             .focus_and_insert_text(
-                &session_id,
+                &form_session_id,
                 r#"[data-ba-role="password"]"#,
                 password.expose_secret(),
             )
             .await?;
 
-        client.submit_form(&session_id).await?;
+        client
+            .submit_form(&form_session_id, form_session_id != top_session_id)
+            .await?;
 
         let outcome = client
-            .wait_for_post_submit(&session_id, &pre_pw_url, true)
+            .wait_for_post_submit(
+                &top_session_id,
+                &form_session_id,
+                &pre_pw_url,
+                true,
+                expected_origin,
+                allow_localhost_http,
+            )
             .await?;
-        let _ = client.cleanup_markers(&session_id).await;
+        let _ = client.cleanup_markers(&form_session_id).await;
         Ok(outcome)
     }
 
@@ -327,15 +374,17 @@ impl BrowserDriver for CdpDriver {
     ) -> AuthResult<LoginOutcome> {
         let mut slot = self.conn.lock().await;
         let client = self.ensure_client(&mut slot).await?;
-        let session_id = client.attach_target(target_id).await?;
-        client.enable_session_domains(&session_id).await;
+        let top_session_id = client.attach_target(target_id).await?;
+        client.enable_session_domains(&top_session_id).await;
 
-        let cur_url = client.get_top_frame_url(&session_id).await?;
+        let cur_url = client.get_top_frame_url(&top_session_id).await?;
         verify_same_or_related_origin(&cur_url, expected_origin, allow_localhost_http)?;
 
-        let probe = client.probe_form(&session_id).await?;
+        let (form_session_id, probe) = client
+            .resolve_form_session(&top_session_id, expected_origin, allow_localhost_http)
+            .await?;
         if probe.has_captcha {
-            let _ = client.cleanup_markers(&session_id).await;
+            let _ = client.cleanup_markers(&form_session_id).await;
             return Ok(LoginOutcome {
                 status: LoginStatus::NeedsHumanChallenge,
                 landed_url: cur_url,
@@ -345,7 +394,7 @@ impl BrowserDriver for CdpDriver {
             });
         }
         if !probe.has_otp {
-            let _ = client.cleanup_markers(&session_id).await;
+            let _ = client.cleanup_markers(&form_session_id).await;
             return Ok(LoginOutcome {
                 status: LoginStatus::NoLoginForm,
                 landed_url: cur_url,
@@ -353,23 +402,28 @@ impl BrowserDriver for CdpDriver {
             });
         }
 
+        if form_session_id != top_session_id {
+            let iframe_url = client.get_top_frame_url(&form_session_id).await?;
+            expected_origin.verify_same_site_frame_origin(&iframe_url, allow_localhost_http)?;
+        }
+
         if trust_device {
-            let _ = client.tick_trust_device_checkbox(&session_id).await;
+            let _ = client.tick_trust_device_checkbox(&form_session_id).await;
         }
 
         let digits = otp_code.expose_secret();
         if probe.otp_box_count >= 6 {
             client
-                .focus_selector(&session_id, r#"[data-ba-role="otp-0"]"#)
+                .focus_selector(&form_session_id, r#"[data-ba-role="otp-0"]"#)
                 .await?;
             for (idx, ch) in digits.chars().enumerate() {
                 if idx > 0 {
                     let sel = format!(r#"[data-ba-role="otp-{idx}"]"#);
-                    let _ = client.focus_selector(&session_id, &sel).await;
+                    let _ = client.focus_selector(&form_session_id, &sel).await;
                 }
                 client
                     .send_session(
-                        &session_id,
+                        &form_session_id,
                         "Input.insertText",
                         json!({ "text": ch.to_string() }),
                     )
@@ -377,15 +431,24 @@ impl BrowserDriver for CdpDriver {
             }
         } else {
             client
-                .focus_and_insert_text(&session_id, r#"[data-ba-role="otp"]"#, digits)
+                .focus_and_insert_text(&form_session_id, r#"[data-ba-role="otp"]"#, digits)
                 .await?;
         }
 
-        client.submit_form(&session_id).await?;
-        let outcome = client
-            .wait_for_post_submit(&session_id, &cur_url, false)
+        client
+            .submit_form(&form_session_id, form_session_id != top_session_id)
             .await?;
-        let _ = client.cleanup_markers(&session_id).await;
+        let outcome = client
+            .wait_for_post_submit(
+                &top_session_id,
+                &form_session_id,
+                &cur_url,
+                false,
+                expected_origin,
+                allow_localhost_http,
+            )
+            .await?;
+        let _ = client.cleanup_markers(&form_session_id).await;
         Ok(outcome)
     }
 
@@ -403,14 +466,16 @@ impl BrowserDriver for CdpDriver {
 
         let mut slot = self.conn.lock().await;
         let client = self.ensure_client(&mut slot).await?;
-        let session_id = client.attach_target(target_id).await?;
-        client.enable_session_domains(&session_id).await;
+        let top_session_id = client.attach_target(target_id).await?;
+        client.enable_session_domains(&top_session_id).await;
 
-        let cur_url = client.get_top_frame_url(&session_id).await?;
+        let cur_url = client.get_top_frame_url(&top_session_id).await?;
         verify_same_or_related_origin(&cur_url, expected_origin, allow_localhost_http)?;
 
         // Never attempt method switching if a CAPTCHA widget is gating the page
-        let probe = client.probe_form(&session_id).await?;
+        let (mut form_session_id, probe) = client
+            .resolve_form_session(&top_session_id, expected_origin, allow_localhost_http)
+            .await?;
         if probe.has_captcha {
             return Ok(None);
         }
@@ -419,7 +484,7 @@ impl BrowserDriver for CdpDriver {
         let mut clicked_any = false;
         for _step in 0..2 {
             let clicked = client
-                .try_click_2fa_fallback(&session_id, prefer_totp, prefer_email)
+                .try_click_2fa_fallback(&form_session_id, prefer_totp, prefer_email)
                 .await
                 .unwrap_or(false);
             if !clicked {
@@ -428,11 +493,14 @@ impl BrowserDriver for CdpDriver {
             clicked_any = true;
             for _ in 0..12 {
                 sleep(Duration::from_millis(350)).await;
-                let now_url = client.get_top_frame_url(&session_id).await?;
+                let now_url = client.get_top_frame_url(&top_session_id).await?;
                 verify_same_or_related_origin(&now_url, expected_origin, allow_localhost_http)?;
-                let p = client.probe_form(&session_id).await?;
+                let (sid, p) = client
+                    .resolve_form_session(&top_session_id, expected_origin, allow_localhost_http)
+                    .await?;
+                form_session_id = sid;
                 if p.has_otp && !p.has_email_otp_prompt {
-                    let _ = client.cleanup_markers(&session_id).await;
+                    let _ = client.cleanup_markers(&form_session_id).await;
                     return Ok(Some(LoginOutcome {
                         status: LoginStatus::NeedsOtp,
                         landed_url: now_url,
@@ -440,7 +508,7 @@ impl BrowserDriver for CdpDriver {
                     }));
                 }
                 if p.has_email_otp_prompt {
-                    let _ = client.cleanup_markers(&session_id).await;
+                    let _ = client.cleanup_markers(&form_session_id).await;
                     return Ok(Some(LoginOutcome {
                         status: LoginStatus::NeedsEmailOtp,
                         landed_url: now_url,
@@ -450,13 +518,13 @@ impl BrowserDriver for CdpDriver {
             }
         }
 
-        let _ = client.cleanup_markers(&session_id).await;
+        let _ = client.cleanup_markers(&form_session_id).await;
         if clicked_any {
             let now_url = client
-                .get_top_frame_url(&session_id)
+                .get_top_frame_url(&top_session_id)
                 .await
                 .unwrap_or(cur_url);
-            let p = client.probe_form(&session_id).await.ok();
+            let p = client.probe_form(&form_session_id).await.ok();
             if let Some(p) = p {
                 if p.has_email_otp_prompt {
                     return Ok(Some(LoginOutcome {
@@ -506,7 +574,14 @@ impl BrowserDriver for CdpDriver {
             .await?;
 
         let outcome = client
-            .wait_for_post_submit(&session_id, &start_url, false)
+            .wait_for_post_submit(
+                &session_id,
+                &session_id,
+                &start_url,
+                false,
+                expected_origin,
+                allow_localhost_http,
+            )
             .await?;
         let _ = client.cleanup_markers(&session_id).await;
         Ok(outcome)
@@ -860,6 +935,150 @@ impl CdpClient {
             })
     }
 
+    async fn list_child_frame_entries(&mut self, top_session_id: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Ok(res) = self
+            .send_session(top_session_id, "Page.getFrameTree", json!({}))
+            .await
+        {
+            if let Some(tree) = res.get("frameTree") {
+                collect_child_frames(tree, true, &mut out);
+            }
+        }
+        out
+    }
+
+    async fn list_iframe_targets(&mut self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Ok(res) = self.send("Target.getTargets", json!({})).await {
+            if let Some(arr) = res.get("targetInfos").and_then(|v| v.as_array()) {
+                for t in arr {
+                    if t.get("type").and_then(|v| v.as_str()) != Some("iframe") {
+                        continue;
+                    }
+                    let tid = t
+                        .get("targetId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let url = t
+                        .get("url")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if !tid.is_empty() && !url.is_empty() {
+                        out.push((tid, url));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Probes the top frame first; if no login/OTP/challenge form is visible there, safely inspects
+    /// verified same-site child iframes / OOPIFs (e.g. `https://idmsa.apple.com` inside
+    /// `https://businessconnect.apple.com`) while rejecting cross-site or opaque iframes.
+    async fn resolve_form_session(
+        &mut self,
+        top_session_id: &str,
+        expected_origin: &VerifiedOrigin,
+        allow_localhost_http: bool,
+    ) -> AuthResult<(String, FormProbe)> {
+        let top_probe = self.probe_form(top_session_id).await?;
+        if top_probe.has_password
+            || top_probe.has_username
+            || top_probe.has_otp
+            || top_probe.has_email_otp_prompt
+            || top_probe.has_challenge
+        {
+            return Ok((top_session_id.to_string(), top_probe));
+        }
+
+        // Gather verified same-site child iframe candidates:
+        // 1. Direct child frames from this tab's Page.getFrameTree (their frameId == OOPIF targetId in Chromium)
+        // 2. Any same-site `type == "iframe"` OOPIF target from Target.getTargets
+        let mut candidates: Vec<(String, String)> = Vec::new();
+        let child_frames = self.list_child_frame_entries(top_session_id).await;
+        for (fid, url) in child_frames {
+            if expected_origin
+                .verify_same_site_frame_origin(&url, allow_localhost_http)
+                .is_ok()
+                && !candidates.iter().any(|(id, _)| id == &fid)
+            {
+                candidates.push((fid, url));
+            }
+        }
+        let iframe_targets = self.list_iframe_targets().await;
+        for (tid, url) in iframe_targets {
+            if expected_origin
+                .verify_same_site_frame_origin(&url, allow_localhost_http)
+                .is_ok()
+                && !candidates.iter().any(|(id, _)| id == &tid)
+            {
+                candidates.push((tid, url));
+            }
+        }
+
+        for (iframe_tid, _url) in candidates {
+            let Ok(iframe_sid) = self.attach_target(&iframe_tid).await else {
+                continue;
+            };
+            self.enable_session_domains(&iframe_sid).await;
+            // Re-verify live frame URL directly via CDP after attach
+            let Ok(live_url) = self.get_top_frame_url(&iframe_sid).await else {
+                continue;
+            };
+            if expected_origin
+                .verify_same_site_frame_origin(&live_url, allow_localhost_http)
+                .is_err()
+            {
+                continue;
+            }
+            if let Ok(p) = self.probe_form(&iframe_sid).await {
+                if p.has_password
+                    || p.has_username
+                    || p.has_otp
+                    || p.has_email_otp_prompt
+                    || p.has_challenge
+                {
+                    return Ok((iframe_sid, p));
+                }
+            }
+        }
+
+        Ok((top_session_id.to_string(), top_probe))
+    }
+
+    async fn try_click_password_option(&mut self, session_id: &str) -> AuthResult<bool> {
+        let expr = r#"(() => {
+  const isVis = (el) => {
+    if (!el || el.disabled) return false;
+    const s = window.getComputedStyle(el);
+    if (!s || s.display === 'none' || s.visibility === 'hidden' || parseFloat(s.opacity || '1') === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 8 && r.height > 8;
+  };
+  const clickables = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(isVis);
+  const btn = clickables.find(el => {
+    const txt = (el.innerText || el.getAttribute('aria-label') || el.id || '').replace(/\s+/g, ' ').trim();
+    return /^(continue with password|use password|sign in with password|enter password|continue-password)$/i.test(txt);
+  });
+  if (btn) { btn.click(); return true; }
+  return false;
+})()"#;
+        let res = self
+            .send_session(
+                session_id,
+                "Runtime.evaluate",
+                json!({ "expression": expr, "returnByValue": true }),
+            )
+            .await?;
+        Ok(res
+            .pointer("/result/value")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false))
+    }
+
     async fn probe_form(&mut self, session_id: &str) -> AuthResult<FormProbe> {
         let res = self
             .send_session(
@@ -938,10 +1157,10 @@ impl CdpClient {
     }});
     if (acctEl) {{ acctEl.click(); return true; }}
   }}
-  // 2. Hidden email/password form toggle (e.g. Netlify "Log in with email", Linear, Notion)
+  // 2. Hidden email/password form toggle (e.g. Netlify "Log in with email", Apple "Continue with Password", Linear, Notion)
   const toggle = clickables.find(el => {{
-    const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
-    return /^(log in with email|sign in with email|continue with email|use email|use password|sign in with password|next)$/i.test(txt);
+    const txt = (el.innerText || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim();
+    return /^(log in with email|sign in with email|continue with email|use email|use password|continue with password|sign in with password|next)$/i.test(txt);
   }});
   if (toggle) {{ toggle.click(); return true; }}
   return false;
@@ -1102,7 +1321,34 @@ impl CdpClient {
         Ok(())
     }
 
-    async fn submit_form(&mut self, session_id: &str) -> AuthResult<()> {
+    async fn submit_form(&mut self, session_id: &str, is_iframe: bool) -> AuthResult<()> {
+        // Inside an OOPIF iframe session, native DOM click avoids viewport-offset discrepancies
+        // between OOPIF local rects and top-level Input.dispatchMouseEvent coordinates.
+        if is_iframe {
+            let clicked = self
+                .send_session(
+                    session_id,
+                    "Runtime.evaluate",
+                    json!({
+                        "expression": r#"(() => {
+                          const btn = document.querySelector('[data-ba-role="submit"]');
+                          if (!btn || btn.disabled) return false;
+                          btn.scrollIntoView({ block: 'center', inline: 'center' });
+                          btn.click();
+                          return true;
+                        })()"#,
+                        "returnByValue": true
+                    }),
+                )
+                .await
+                .ok()
+                .and_then(|v| v.pointer("/result/value").and_then(|b| b.as_bool()))
+                .unwrap_or(false);
+            if clicked {
+                return Ok(());
+            }
+        }
+
         let click_point = self
             .send_session(
                 session_id,
@@ -1176,22 +1422,39 @@ impl CdpClient {
 
     async fn wait_for_post_submit(
         &mut self,
-        session_id: &str,
+        top_session_id: &str,
+        form_session_id: &str,
         start_url: &str,
         was_password_step: bool,
+        expected_origin: &VerifiedOrigin,
+        allow_localhost_http: bool,
     ) -> AuthResult<LoginOutcome> {
         let mut last_url = start_url.to_string();
+        let mut active_form_sid = form_session_id.to_string();
+        let started_in_iframe = form_session_id != top_session_id;
         for _ in 0..16 {
             sleep(Duration::from_millis(450)).await;
-            let cur_url = match self.get_top_frame_url(session_id).await {
+            let cur_url = match self.get_top_frame_url(top_session_id).await {
                 Ok(u) => u,
                 Err(_) => continue,
             };
             last_url = cur_url.clone();
 
-            let probe = match self.probe_form(session_id).await {
+            let probe = match self.probe_form(&active_form_sid).await {
                 Ok(p) => p,
-                Err(_) => continue,
+                Err(_) => {
+                    // Login iframe likely detached or navigated after successful auth; re-resolve!
+                    match self
+                        .resolve_form_session(top_session_id, expected_origin, allow_localhost_http)
+                        .await
+                    {
+                        Ok((sid, p)) => {
+                            active_form_sid = sid;
+                            p
+                        }
+                        Err(_) => continue,
+                    }
+                }
             };
 
             // Explicit error banner check first
@@ -1225,7 +1488,7 @@ impl CdpClient {
                 });
             }
 
-            // Standard TOTP input
+            // Standard TOTP / 6-digit security code input
             if was_password_step && probe.has_otp && !probe.has_password {
                 return Ok(LoginOutcome {
                     status: LoginStatus::NeedsOtp,
@@ -1265,6 +1528,19 @@ impl CdpClient {
                     status: LoginStatus::Authenticated,
                     landed_url: cur_url,
                     detail: "Navigated away from login form".into(),
+                });
+            }
+            if started_in_iframe
+                && active_form_sid == top_session_id
+                && !probe.has_password
+                && !probe.has_username
+                && !probe.has_otp
+                && !probe.has_email_otp_prompt
+            {
+                return Ok(LoginOutcome {
+                    status: LoginStatus::Authenticated,
+                    landed_url: cur_url,
+                    detail: "Embedded login iframe closed after authentication".into(),
                 });
             }
             if !was_password_step && !probe.has_otp && !probe.has_password && !probe.has_email_otp_prompt {
@@ -1358,6 +1634,31 @@ fn is_auth_url(url: &str) -> bool {
         || u.contains("accounts.google.com")
 }
 
+fn collect_child_frames(node: &Value, is_root: bool, out: &mut Vec<(String, String)>) {
+    if !is_root {
+        if let Some(frame) = node.get("frame") {
+            let id = frame
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let url = frame
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !id.is_empty() && !url.is_empty() {
+                out.push((id, url));
+            }
+        }
+    }
+    if let Some(children) = node.get("childFrames").and_then(|v| v.as_array()) {
+        for ch in children {
+            collect_child_frames(ch, false, out);
+        }
+    }
+}
+
 fn strip_query_hash(u: &str) -> &str {
     let no_hash = u.split('#').next().unwrap_or(u);
     no_hash.split('?').next().unwrap_or(no_hash)
@@ -1430,14 +1731,14 @@ const FORM_PROBE_JS: &str = r#"(() => {
     }
   }
 
-  // Detect username / email field
+  // Detect username / email field (handles underscored IDs like Apple's `account_name_text_field`)
   const userInput = inputs.find(i => {
     if (i === pwInput || i.hasAttribute('data-ba-role')) return false;
     const t = (i.type || 'text').toLowerCase();
     if (!['email', 'text', 'tel'].includes(t)) return false;
     const ac = (i.autocomplete || '').toLowerCase();
     const meta = ((i.name || '') + ' ' + (i.id || '') + ' ' + (i.placeholder || '') + ' ' + (i.getAttribute('aria-label') || '')).toLowerCase();
-    return t === 'email' || ac.includes('username') || ac.includes('email') || /\b(email|user|login|identifier|account)\b/.test(meta);
+    return t === 'email' || ac.includes('username') || ac.includes('email') || /(email|user|login|identifier|account|apple.?id)/i.test(meta);
   }) || (pwInput ? inputs.find(i => i !== pwInput && !i.hasAttribute('data-ba-role') && ['email', 'text'].includes((i.type || 'text').toLowerCase())) : null);
 
   let usernameNeedsFill = false;
@@ -1446,13 +1747,14 @@ const FORM_PROBE_JS: &str = r#"(() => {
     usernameNeedsFill = !userInput.value || userInput.value.trim().length === 0;
   }
 
-  // Detect primary submit / Next button
+  // Detect primary submit / Next button (includes Apple's `#sign-in` arrow button)
   const scopeForm = (pwInput && pwInput.form) || (userInput && userInput.form) || document;
   const buttons = Array.from(scopeForm.querySelectorAll('button, input[type="submit"], [role="button"]')).filter(isVisible);
+  const btnLabel = (b) => (b.innerText || b.value || b.getAttribute('aria-label') || b.id || '').replace(/\s+/g, ' ').trim();
   const submitBtn =
     buttons.find(b => (b.type || '').toLowerCase() === 'submit') ||
-    buttons.find(b => /^(next|sign in|log in|login|continue|verify|submit|confirm)$/i.test((b.innerText || b.value || b.getAttribute('aria-label') || '').trim())) ||
-    buttons.find(b => /(sign in|log in|next|continue|verify)/i.test((b.innerText || b.value || b.getAttribute('aria-label') || '').trim()));
+    buttons.find(b => /^(next|sign in|sign-in|log in|login|continue|verify|submit|confirm)$/i.test(btnLabel(b))) ||
+    buttons.find(b => /(sign.?in|log.?in|next|continue|verify)/i.test(btnLabel(b)));
   if (submitBtn) {
     submitBtn.setAttribute('data-ba-role', 'submit');
   }
@@ -1470,7 +1772,7 @@ const FORM_PROBE_JS: &str = r#"(() => {
     hasCaptcha = true;
     hasChallenge = true;
     challengeReason = 'CAPTCHA / anti-bot widget detected';
-  } else if (/(tap yes on your phone|check your phone|use your passkey|touch your security key|verify it.?s you with your device|confirm with passkey|use a security key|two-factor authentication.*security key|waiting for passkey)/i.test(bodyText)) {
+  } else if (!hasOtp && /(tap yes on your phone|check your phone|use your passkey|touch your security key|verify it.?s you with your device|confirm with passkey|use a security key|two-factor authentication.*security key|waiting for passkey)/i.test(bodyText)) {
     hasChallenge = true;
     challengeReason = 'Passkey, security key, or device push approval requested by site';
   }
